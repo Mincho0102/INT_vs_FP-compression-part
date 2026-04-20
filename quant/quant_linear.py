@@ -3,7 +3,7 @@ from datasets import load_dataset
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from quant.quant_func import int_quant,fp_quant
+from quant.quant_func import int_quant, fp_quant, deepseek_fp8_quant, deepseek_fp8_quant_weight
 from quant.hadamard import random_hadamard_matrix, hadamard_rotate,generate_new_hadamard
 
 
@@ -25,6 +25,8 @@ class QuantParams:
         self.clip_style = config.clip_style
         self.scale_quant = config.scale_quant
         self.scale_quant_2 = config.scale_quant_2
+        self.w_tile_size = getattr(config, 'w_tile_size', 128)
+        self.super_block_size = getattr(config, 'super_block_size', -1)
 
 
 
@@ -32,8 +34,8 @@ class IntQuantLinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, quant_params, rotate_h=None):
         # Forward quantization
-        quantized_x = int_quant(x, quant_params.q1_x, group_size=quant_params.group_size,e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2)
-        quantized_weight = int_quant(weight, quant_params.q1_w, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2)
+        quantized_x = int_quant(x, quant_params.q1_x, group_size=quant_params.group_size,e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
+        quantized_weight = int_quant(weight, quant_params.q1_w, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
         out = F.linear(quantized_x, quantized_weight, bias)
         
         # Save for backward pass
@@ -61,8 +63,8 @@ class FPQuantLinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, quant_params, rotate_h=None):
         # Forward quantization
-        quantized_x = fp_quant(x, quant_params.q1_x, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2)
-        quantized_weight = fp_quant(weight, quant_params.q1_w, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2)
+        quantized_x = fp_quant(x, quant_params.q1_x, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
+        quantized_weight = fp_quant(weight, quant_params.q1_w, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
         out = F.linear(quantized_x, quantized_weight, bias)
         
         # Save for backward pass
@@ -99,6 +101,45 @@ class FPQuantLinearFunction(torch.autograd.Function):
         
         return grad_input, grad_weight, grad_bias, None, None, None
 
+
+
+class DeepSeekFP8QuantLinearFunction(torch.autograd.Function):
+    """
+    DeepSeek fine-grained FP8 (E4M3, per-1×group_size block, BF16 scale).
+    Inference: quantizes both activations and weights with group_size-element blocks.
+    Training backward: matches the same FP8 scheme for gradients.
+    """
+    @staticmethod
+    def forward(ctx, x, weight, bias, quant_params, rotate_h=None):
+        act_gs = quant_params.group_size if quant_params.group_size > 0 else 128
+        w_ts = quant_params.w_tile_size  # default 128
+        # Activation: per-token per-128-channel (1D group)
+        quantized_x = deepseek_fp8_quant(x, group_size=act_gs)
+        # Weight: per-128×128-tile (2D tile)
+        quantized_weight = deepseek_fp8_quant_weight(weight, tile_size=w_ts)
+        out = F.linear(quantized_x, quantized_weight, bias)
+        ctx.save_for_backward(x, weight, bias, rotate_h)
+        ctx.quant_params = quant_params
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, weight, bias, rotate_h = ctx.saved_tensors
+        quant_params = ctx.quant_params
+        act_gs = quant_params.group_size if quant_params.group_size > 0 else 128
+        w_ts = quant_params.w_tile_size
+
+        quantized_grad_output = deepseek_fp8_quant(grad_output, group_size=act_gs)
+        # weight.t() is still 2D → 2D tile quantization
+        quantized_weight_t = deepseek_fp8_quant_weight(weight.t(), tile_size=w_ts)
+        grad_input = F.linear(quantized_grad_output, quantized_weight_t)
+
+        quantized_grad_output_t = deepseek_fp8_quant(grad_output.transpose(1, 2), group_size=act_gs)
+        quantized_x = deepseek_fp8_quant(x, group_size=act_gs)
+        grad_weight = torch.matmul(quantized_grad_output_t, quantized_x).sum(dim=0)
+
+        grad_bias = quantized_grad_output.sum(0) if bias is not None else None
+        return grad_input, grad_weight, grad_bias, None, None
 
 
 class QuantLinear(nn.Module):
@@ -146,6 +187,18 @@ class QuantLinear(nn.Module):
                     f"e8_scale={self.quant_params.e8_scale}, "
                     f"rotate_dim={self.quant_params.rotate_dim})"
                 )
+            elif self.quant_params.quant_type == "deepseek_fp8":
+                act_gs = self.quant_params.group_size if self.quant_params.group_size > 0 else 128
+                return (
+                    f"{self.__class__.__name__}("
+                    f"in_features={self.in_features}, "
+                    f"out_features={self.out_features}, "
+                    f"bias={self.bias is not None}, "
+                    f"quant_type=deepseek_fp8(E4M3), "
+                    f"act_group_size={act_gs}, "
+                    f"w_tile_size={self.quant_params.w_tile_size}x{self.quant_params.w_tile_size}, "
+                    f"rotate_dim={self.quant_params.rotate_dim})"
+                )
             else:
                 return (
                     f"{self.__class__.__name__}("
@@ -182,7 +235,11 @@ class QuantLinear(nn.Module):
         with torch.no_grad():
             if config.w_quant_inplace:
                 ori_weight = original_module.weight
-                quant_weight = int_quant(ori_weight, config.q1_w, group_size=config.group_size, e8_scale=config.e8_scale, e8_scale_op=config.e8_scale_op, clip_style=config.clip_style, scale_quant=config.scale_quant)
+                if config.quant_type == "deepseek_fp8":
+                    w_ts = getattr(config, 'w_tile_size', 128)
+                    quant_weight = deepseek_fp8_quant_weight(ori_weight, tile_size=w_ts)
+                else:
+                    quant_weight = int_quant(ori_weight, config.q1_w, group_size=config.group_size, e8_scale=config.e8_scale, e8_scale_op=config.e8_scale_op, clip_style=config.clip_style, scale_quant=config.scale_quant)
                 new_module.weight.copy_(quant_weight)
                 new_module.quant_params.q1_w = 16
             else:
@@ -204,5 +261,7 @@ class QuantLinear(nn.Module):
             return FPQuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
         elif self.quant_params.quant_type == "int":
             return IntQuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
+        elif self.quant_params.quant_type == "deepseek_fp8":
+            return DeepSeekFP8QuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
         else:
             raise ValueError(f"Unknown quant_type: '{self.quant_params.quant_type}'")

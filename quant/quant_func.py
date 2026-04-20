@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 
 
 
@@ -12,7 +13,7 @@ def cal_s_fp(x, Qmax, epsilon):
 
 
 
-def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_scale_op='ceil', scale_quant=False, scale_quant_2=False, epsilon=1e-25):
+def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_scale_op='ceil', scale_quant=False, scale_quant_2=False, super_block_size=-1, epsilon=1e-25, return_scale=False):
     if bit >= 16:
         return x
     assert bit == e_bit + m_bit + 1
@@ -59,20 +60,49 @@ def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_
             s = (2**(e8m0.clamp(-127, 127))).to(dtype=x.dtype)
         else:
             raise ValueError(f"e8_scale_op {e8_scale_op} not supported")
-    if scale_quant:
-        # E4M3 quant for scale + bf16 per-tensor scale, follow NVFP4
-        s_of_s = s.abs().max()/ 448
-        quant_s = (s/s_of_s).to(torch.float8_e4m3fn)
-        s = s_of_s * quant_s.bfloat16()
-    if scale_quant_2:
-        # E4M3 quant for scale + E8M0 per-tensor scale
-        s_of_s = s.abs().max()/ 448
-        s_of_s = s_of_s.clamp(1e-25, 1e25) 
-        s_of_s = (2**(s_of_s.log2().ceil().clamp(-127, 127))).to(dtype=x.dtype)
-        s_of_s = s_of_s.clamp(1e-25, 1e25) 
-        quant_s = (s/s_of_s).clamp(max=448).to(torch.float8_e4m3fn)
-        s = s_of_s * quant_s.bfloat16()
-    s = s.clamp(1e-25, 1e25) 
+    if scale_quant or scale_quant_2:
+        # Two-level scale quantization:
+        #   Level 1: per-group scale → quantized to E4M3
+        #   Level 2: global scale (scale-of-scale) → BF16 (scale_quant) or E8M0 (scale_quant_2)
+        #
+        # super_block_size controls Level 2 granularity:
+        #   -1 = per-tensor (1 global scale for entire tensor, original behavior)
+        #   >0 = per-N-groups super-block (GGUF-style, 1 global scale per N groups)
+        s_flat = s.reshape(-1)  # flatten all group scales
+        n_groups = s_flat.shape[0]
+
+        if super_block_size > 0 and super_block_size < n_groups:
+            # Pad to multiple of super_block_size
+            pad_len = (-n_groups) % super_block_size
+            if pad_len > 0:
+                s_flat = F.pad(s_flat, (0, pad_len), value=1e-25)
+            s_blocks = s_flat.reshape(-1, super_block_size)  # [n_superblocks, super_block_size]
+
+            # Compute per-super-block global scale
+            s_of_s = s_blocks.abs().amax(dim=-1, keepdim=True) / 448  # [n_superblocks, 1]
+        else:
+            # Per-tensor global scale (original behavior)
+            s_of_s = s.abs().max() / 448
+            s_blocks = None
+
+        if scale_quant_2:
+            # E8M0 quantize the global scale
+            s_of_s = s_of_s.clamp(1e-25, 1e25)
+            s_of_s = (2**(s_of_s.log2().ceil().clamp(-127, 127))).to(dtype=x.dtype)
+
+        s_of_s = s_of_s.clamp(1e-25, 1e25)
+
+        if s_blocks is not None:
+            # Per-super-block: quantize block scales within each super-block
+            quant_s = (s_blocks / s_of_s).clamp(max=448).to(torch.float8_e4m3fn)
+            s_restored = (s_of_s * quant_s.bfloat16()).reshape(-1)[:n_groups]
+            s = s_restored.reshape(s.shape)
+        else:
+            # Per-tensor global scale
+            quant_s = (s / s_of_s).clamp(max=448).to(torch.float8_e4m3fn)
+            s = s_of_s * quant_s.bfloat16()
+
+    s = s.clamp(1e-25, 1e25)
     x = x / s
     sign, x_abs = x.sign(), x.abs()
     expo = torch.floor(torch.log2(x.abs() + epsilon))
@@ -104,12 +134,16 @@ def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_
 
     if group_size > 0:
         y = y.reshape(original_shape)
-    
+
     # Transpose back to original shape if dim was changed
     if dim != -1 and dim != len(original_shape) - 1:
         perm_back = list(range(len(original_shape)))
         perm_back[dim], perm_back[-1] = perm_back[-1], perm_back[dim]
         y = y.permute(*perm_back)
+        s = s.permute(*perm_back)
+
+    if return_scale:
+        return y, s
     return y
 
 def print_fp_quant(e_bit=5, m_bit=2):
@@ -129,7 +163,62 @@ def print_fp_quant(e_bit=5, m_bit=2):
     print(f"unique num in  4096 number: {len(torch.unique(quant_data))}")
 
 
-def int_quant(x, bit, dim=-1, group_size=-1, e8_scale=False, e8_scale_op="ceil", clip_style="sym", scale_quant=False, scale_quant_2=False):
+def deepseek_fp8_quant(x, group_size=128, epsilon=1e-25):
+    """
+    DeepSeek FP8 activation quantization: per-token per-128-channel (1×group_size block).
+    E4M3 format with BF16 scale per group.
+    Reference: DeepSeek-V3 Technical Report.
+    """
+    return fp_quant(
+        x, bit=8, e_bit=4, m_bit=3,
+        group_size=group_size,
+        e8_scale=False, scale_quant=False,
+        epsilon=epsilon,
+    )
+
+
+def deepseek_fp8_quant_weight(w, tile_size=128, epsilon=1e-25):
+    """
+    DeepSeek FP8 weight quantization: per-(tile_size × tile_size) tile.
+    E4M3 format with one BF16 scale per 2D tile.
+    Reference: DeepSeek-V3 Technical Report — per-128×128-block quantization for weights.
+
+    Strategy: reshape each tile into a flat row so fp_quant (group_size=-1) assigns
+    exactly one scale per tile.
+      [M, K] → [nM, tile, nK, tile] → permute → [nM*nK, tile*tile] → fp_quant → back
+    """
+    assert w.dim() == 2, "deepseek_fp8_quant_weight requires a 2D weight matrix"
+    M, K = w.shape
+    pad_M = (-M) % tile_size
+    pad_K = (-K) % tile_size
+    if pad_M > 0 or pad_K > 0:
+        w = F.pad(w, (0, pad_K, 0, pad_M))
+    M_pad, K_pad = w.shape
+    nM, nK = M_pad // tile_size, K_pad // tile_size
+
+    # Each tile becomes one row → fp_quant with group_size=-1 gives one scale per tile
+    w_flat = (
+        w.reshape(nM, tile_size, nK, tile_size)
+         .permute(0, 2, 1, 3)
+         .reshape(nM * nK, tile_size * tile_size)
+    )
+    w_q_flat = fp_quant(
+        w_flat, bit=8, e_bit=4, m_bit=3,
+        group_size=-1,
+        e8_scale=False, scale_quant=False,
+        epsilon=epsilon,
+    )
+    w_q = (
+        w_q_flat.reshape(nM, nK, tile_size, tile_size)
+                .permute(0, 2, 1, 3)
+                .reshape(M_pad, K_pad)
+    )
+    if pad_M > 0 or pad_K > 0:
+        w_q = w_q[:M, :K].contiguous()
+    return w_q
+
+
+def int_quant(x, bit, dim=-1, group_size=-1, e8_scale=False, e8_scale_op="ceil", clip_style="sym", scale_quant=False, scale_quant_2=False, super_block_size=-1):
     if bit >= 16:
         return x
     qmax = 2**(bit - 1) - 1
@@ -170,18 +259,34 @@ def int_quant(x, bit, dim=-1, group_size=-1, e8_scale=False, e8_scale_op="ceil",
             s = (2**((xmax.log2().floor()-torch.tensor(qmax, dtype=torch.float32, device=x.device).log2().floor()).clamp(-127, 127))).to(dtype=x.dtype)
         else:
             raise ValueError("e8_scale_op must be 'ceil', 'floor', 'round' or 'ocp'")
-    if scale_quant:
-        # E4M3 quant for scale, follow NVFP4
-        s_of_s = s.abs().max().float()/ 448
-        quant_s = (s/s_of_s).to(torch.float8_e4m3fn)
-        s = s_of_s * quant_s.bfloat16()
-    if scale_quant_2:
-        # E4M3 quant for scale + E8M0 per-tensor scale
-        s_of_s = s.abs().max()/ 448
+    if scale_quant or scale_quant_2:
+        s_flat = s.reshape(-1)
+        n_groups = s_flat.shape[0]
+
+        if super_block_size > 0 and super_block_size < n_groups:
+            pad_len = (-n_groups) % super_block_size
+            if pad_len > 0:
+                s_flat = F.pad(s_flat, (0, pad_len), value=1e-25)
+            s_blocks = s_flat.reshape(-1, super_block_size)
+            s_of_s = s_blocks.abs().amax(dim=-1, keepdim=True).float() / 448
+        else:
+            s_of_s = s.abs().max().float() / 448
+            s_blocks = None
+
+        if scale_quant_2:
+            s_of_s = s_of_s.clamp(1e-25, 1e25)
+            s_of_s = (2**(s_of_s.log2().ceil().clamp(-127, 127))).to(dtype=x.dtype)
+
         s_of_s = s_of_s.clamp(1e-25, 1e25)
-        s_of_s = (2**(s_of_s.log2().ceil().clamp(-127, 127))).to(dtype=x.dtype)
-        quant_s = (s/s_of_s).to(torch.float8_e4m3fn)
-        s = s_of_s * quant_s.bfloat16()
+
+        if s_blocks is not None:
+            quant_s = (s_blocks / s_of_s).clamp(max=448).to(torch.float8_e4m3fn)
+            s_restored = (s_of_s * quant_s.bfloat16()).reshape(-1)[:n_groups]
+            s = s_restored.reshape(s.shape)
+        else:
+            quant_s = (s / s_of_s).clamp(max=448).to(torch.float8_e4m3fn)
+            s = s_of_s * quant_s.bfloat16()
+
     s = s.clamp(1e-25, 1e25)  # avoid zero
     x_scaled = x_grouped / s
     if torch.isnan(x_scaled).any():
