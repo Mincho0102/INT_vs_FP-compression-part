@@ -235,11 +235,27 @@ class QuantLinear(nn.Module):
         with torch.no_grad():
             if config.w_quant_inplace:
                 ori_weight = original_module.weight
+                super_block_size = getattr(config, 'super_block_size', -1)
                 if config.quant_type == "deepseek_fp8":
                     w_ts = getattr(config, 'w_tile_size', 128)
                     quant_weight = deepseek_fp8_quant_weight(ori_weight, tile_size=w_ts)
+                elif config.quant_type == "fp":
+                    quant_weight = fp_quant(
+                        ori_weight, config.q1_w, config.e_bit, config.m_bit,
+                        group_size=config.group_size,
+                        e8_scale=config.e8_scale, e8_scale_op=config.e8_scale_op,
+                        scale_quant=config.scale_quant, scale_quant_2=config.scale_quant_2,
+                        super_block_size=super_block_size,
+                    )
                 else:
-                    quant_weight = int_quant(ori_weight, config.q1_w, group_size=config.group_size, e8_scale=config.e8_scale, e8_scale_op=config.e8_scale_op, clip_style=config.clip_style, scale_quant=config.scale_quant)
+                    quant_weight = int_quant(
+                        ori_weight, config.q1_w,
+                        group_size=config.group_size,
+                        e8_scale=config.e8_scale, e8_scale_op=config.e8_scale_op,
+                        clip_style=config.clip_style,
+                        scale_quant=config.scale_quant, scale_quant_2=config.scale_quant_2,
+                        super_block_size=super_block_size,
+                    )
                 new_module.weight.copy_(quant_weight)
                 new_module.quant_params.q1_w = 16
             else:
