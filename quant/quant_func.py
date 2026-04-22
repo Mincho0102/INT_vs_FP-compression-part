@@ -13,10 +13,15 @@ def cal_s_fp(x, Qmax, epsilon):
 
 
 
-def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_scale_op='ceil', scale_quant=False, scale_quant_2=False, super_block_size=-1, epsilon=1e-25, return_scale=False):
+def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_scale_op='ceil', scale_quant=False, scale_quant_2=False, super_block_size=-1, epsilon=1e-25, return_scale=False, *, s_of_s_override=None, s_of_s_accum=None):
     if bit >= 16:
         return x
     assert bit == e_bit + m_bit + 1
+    # Calibration hooks: only meaningful under scale_quant / scale_quant_2.
+    # Outside that branch (e8_scale or plain group scales) there is no s_of_s
+    # to override/export, so we silently ignore them to keep defaults inert.
+    if s_of_s_override is not None and s_of_s_accum is not None:
+        raise ValueError("s_of_s_override and s_of_s_accum are mutually exclusive")
     # assert e_bit > 0 and m_bit > 0, "e_bit and m_bit must be positive"
     bias = 2 ** (e_bit - 1) - 1  if e_bit > 0 else 1
     if e_bit > 0:
@@ -79,11 +84,27 @@ def fp_quant(x, bit, e_bit=4, m_bit=3, dim=-1, group_size=-1, e8_scale=False,e8_
             s_blocks = s_flat.reshape(-1, super_block_size)  # [n_superblocks, super_block_size]
 
             # Compute per-super-block global scale
-            s_of_s = s_blocks.abs().amax(dim=-1, keepdim=True) / 448  # [n_superblocks, 1]
+            s_of_s_dyn = s_blocks.abs().amax(dim=-1, keepdim=True) / 448  # [n_superblocks, 1]
         else:
             # Per-tensor global scale (original behavior)
-            s_of_s = s.abs().max() / 448
+            s_of_s_dyn = s.abs().max() / 448
             s_blocks = None
+
+        # Calibration: export just-computed dynamic s_of_s if caller provided a slot.
+        if s_of_s_accum is not None:
+            # Mutable list/container: write detached scalar / block tensor.
+            s_of_s_accum[0] = s_of_s_dyn.detach()
+
+        # Calibration: allow caller to substitute a pre-computed s_of_s. Per spec,
+        # override is ONLY honored in the per-tensor branch (super_block_size <= 0
+        # or ignored). For super-block mode the override is ignored with a clear
+        # comment — the driver only collects per-tensor calibration artifacts.
+        if s_of_s_override is not None and s_blocks is None:
+            s_of_s = s_of_s_override.to(device=x.device, dtype=x.dtype)
+        else:
+            # Super-block path: override intentionally ignored (shape-dependent
+            # calibration is a follow-up). Per-tensor no-override: use dynamic.
+            s_of_s = s_of_s_dyn
 
         if scale_quant_2:
             # E8M0 quantize the global scale
@@ -218,9 +239,14 @@ def deepseek_fp8_quant_weight(w, tile_size=128, epsilon=1e-25):
     return w_q
 
 
-def int_quant(x, bit, dim=-1, group_size=-1, e8_scale=False, e8_scale_op="ceil", clip_style="sym", scale_quant=False, scale_quant_2=False, super_block_size=-1):
+def int_quant(x, bit, dim=-1, group_size=-1, e8_scale=False, e8_scale_op="ceil", clip_style="sym", scale_quant=False, scale_quant_2=False, super_block_size=-1, *, s_of_s_override=None, s_of_s_accum=None):
     if bit >= 16:
         return x
+    # Calibration hooks: only meaningful under scale_quant / scale_quant_2.
+    # Outside that branch (e8_scale or plain group scales) there is no s_of_s
+    # to override/export, so we silently ignore them to keep defaults inert.
+    if s_of_s_override is not None and s_of_s_accum is not None:
+        raise ValueError("s_of_s_override and s_of_s_accum are mutually exclusive")
     qmax = 2**(bit - 1) - 1
     if clip_style == "sym":
         qmin = -qmax
@@ -268,10 +294,22 @@ def int_quant(x, bit, dim=-1, group_size=-1, e8_scale=False, e8_scale_op="ceil",
             if pad_len > 0:
                 s_flat = F.pad(s_flat, (0, pad_len), value=1e-25)
             s_blocks = s_flat.reshape(-1, super_block_size)
-            s_of_s = s_blocks.abs().amax(dim=-1, keepdim=True).float() / 448
+            s_of_s_dyn = s_blocks.abs().amax(dim=-1, keepdim=True).float() / 448
         else:
-            s_of_s = s.abs().max().float() / 448
+            s_of_s_dyn = s.abs().max().float() / 448
             s_blocks = None
+
+        # Calibration: export just-computed dynamic s_of_s if caller provided a slot.
+        if s_of_s_accum is not None:
+            s_of_s_accum[0] = s_of_s_dyn.detach()
+
+        # Calibration: allow caller to substitute a pre-computed s_of_s. Override
+        # is ONLY honored in the per-tensor branch (super_block_size <= 0).
+        # Super-block path: override intentionally ignored.
+        if s_of_s_override is not None and s_blocks is None:
+            s_of_s = s_of_s_override.to(device=x.device, dtype=s_of_s_dyn.dtype)
+        else:
+            s_of_s = s_of_s_dyn
 
         if scale_quant_2:
             s_of_s = s_of_s.clamp(1e-25, 1e25)

@@ -4,7 +4,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
 import argparse
 import os
 import csv
-from quant.utils import wrap_to_quant_model
+from quant.utils import wrap_to_quant_model, load_calibration
 from tqdm import tqdm
 from eval.data import get_wikitext2_test, get_c4_test, get_pg19_test
 from accelerate import infer_auto_device_map, dispatch_model, init_empty_weights
@@ -58,11 +58,29 @@ def parse_args():
                              'Caches are keyed by (model, dataset, topk, seqlen). '
                              'Skips FP forward passes on cache hit.')
 
+    # Unified calibration: points at an artifact produced by
+    # experiments/calibrate_s_of_s.py containing both SmoothQuant act_scales
+    # (+ alpha) and the static x_s_of_s / w_s_of_s buffers. When set, the
+    # evaluator applies SmoothQuant migration before wrap_to_quant_model and
+    # loads the s_of_s buffers afterwards. Default None = pristine NVFP8 /
+    # MXFP8 with dynamic s_of_s, bit-identical to the pre-calib codepath.
+    # The FP baseline is never perturbed by calibration, so FP logits caches
+    # are shared across calib-on / calib-off runs.
+    parser.add_argument('--calib_file', type=str, default=None,
+                        help='Unified calibration artifact (.pt) from '
+                             'experiments/calibrate_s_of_s.py. Contains '
+                             'act_scales + smooth_alpha + x/w_s_of_s.')
+
     args = parser.parse_args()
     return args
 
+
 def _get_fp_cache_path(cache_dir, model_path, dataset, topk, seqlen):
-    """Generate deterministic cache file path for (model, dataset, topk, seqlen)."""
+    """Deterministic cache file path for (model, dataset, topk, seqlen).
+
+    The FP baseline is independent of any calibration state, so the cache key
+    is simply the tuple above.
+    """
     model_name = os.path.basename(model_path).replace("/", "_")
     return os.path.join(cache_dir, f"{model_name}_{dataset}_top{topk}_seq{seqlen}.pt")
 
@@ -110,12 +128,18 @@ def _load_model_with_device_map(model_path, max_memory):
     return model
 
 
-def _load_testenc(tokenizer, dataset, seqlen):
-    """Load and reshape test encoding."""
+def _load_testenc(tokenizer, dataset, seqlen, c4_offset=0, c4_n_samples=128):
+    """Load and reshape test encoding.
+
+    c4_offset / c4_n_samples: only used when dataset == 'c4'. Lets callers
+    (e.g. calibration scripts) request a disjoint slice from the eval set.
+    Defaults preserve the original eval behavior.
+    """
     if dataset == 'wikitext2':
         testenc = get_wikitext2_test(tokenizer).input_ids
     elif dataset == 'c4':
-        testenc = get_c4_test(tokenizer, n_samples=128, seqlen=seqlen)
+        testenc = get_c4_test(tokenizer, n_samples=c4_n_samples,
+                              seqlen=seqlen, offset=c4_offset)
     elif dataset == 'pg19':
         testenc = get_pg19_test(tokenizer, n_samples=32, seqlen=seqlen)
     else:
@@ -129,10 +153,11 @@ def _load_testenc(tokenizer, dataset, seqlen):
 def compute_fp_logits(model_path, tokenizer, max_memory, seqlen=4096,
                       dataset='wikitext2', topk=100, debug=False,
                       cache_dir=None):
-    """
-    Compute and cache FP model's top-k logits.
-    If cache_dir is set and a cache exists, loads from disk (no GPU needed).
-    Returns (cached_fp_logits, testenc).
+    """Compute and cache FP model's top-k logits.
+
+    The FP baseline is never modified by calibration, so the cache key is the
+    plain (model, dataset, topk, seqlen) tuple; calib-on / calib-off runs
+    share the same cache file.
     """
     # Check disk cache
     if cache_dir:
@@ -197,23 +222,60 @@ def evaluate_ppl_and_kl(model_path, quant_args, tokenizer, seqlen=4096,
     max_memory = getattr(quant_args, 'max_memory', '23GB')
     debug = getattr(quant_args, 'debug', False)
 
+    calib_file = getattr(quant_args, 'calib_file', None)
+
     # =================================================================
     # Stage 1: Get FP logits (from cache or compute)
     # =================================================================
+    # FP baseline is independent of calibration — cache is shared.
     cached_fp_logits, testenc = compute_fp_logits(
         model_path, tokenizer, max_memory,
         seqlen=seqlen, dataset=dataset, topk=topk,
-        debug=debug, cache_dir=fp_logits_cache_dir
+        debug=debug, cache_dir=fp_logits_cache_dir,
     )
     nsamples = testenc.shape[0]
 
     # =================================================================
-    # Stage 2: Load model, wrap with quantization, evaluate
+    # Stage 2: Load model, apply unified calibration if provided, evaluate.
     # =================================================================
     print("\n--- Stage 2: Evaluating Quant model for PPL and KL ---")
     quant_model = _load_model_with_device_map(model_path, max_memory)
+
+    # Unified calibration: the artifact may carry SmoothQuant (act_scales +
+    # alpha) and/or static x_s_of_s / w_s_of_s buffers. Either is optional —
+    # when only one is present, only that effect is applied.
+    #   - SmoothQuant migration MUST run before wrap_to_quant_model (wrap
+    #     deletes the original nn.Linear.weight).
+    #   - s_of_s buffers are set AFTER wrap.
+    calib_smooth_alpha = None
+    if calib_file:
+        blob = torch.load(calib_file, map_location='cpu', weights_only=True)
+        if blob.get('schema_version') != 2:
+            raise RuntimeError(
+                f"--calib_file schema_version={blob.get('schema_version')} "
+                "is not supported. Regenerate with the current "
+                "quant/calibrate.py driver (produces v2)."
+            )
+        sa = blob.get('smooth_alpha')
+        act_scales = blob.get('act_scales', {})
+        if sa is not None and act_scales:
+            from quant.smoothquant import apply_smoothquant
+            calib_smooth_alpha = float(sa)
+            print(f"[calib] applying SmoothQuant from {calib_file} "
+                  f"(alpha={calib_smooth_alpha})")
+            apply_smoothquant(quant_model, act_scales,
+                              alpha=calib_smooth_alpha)
+        else:
+            print(f"[calib] {calib_file}: SmoothQuant not present in artifact")
+
     wrap_to_quant_model(quant_model, quant_args)
+
+    if calib_file:
+        load_calibration(quant_model, calib_file)
+
     quant_model.eval()
+    # stash alpha for downstream CSV writing
+    quant_args._calib_smooth_alpha = calib_smooth_alpha
 
     nlls = []
     kls = []
@@ -308,13 +370,20 @@ if __name__ == '__main__':
     print("="*30)
 
     if args.result_file:
+        # Column order matches the historical CSV so new rows append cleanly
+        # to already-written result files. `smoothquant` is a derived flag
+        # (True iff --calib_file was supplied; the unified artifact always
+        # carries SmoothQuant).
         fieldnames = [
             'exp_id', 'model', 'dataset', 'quant_type',
             'q1_x', 'q1_w', 'group_size', 'w_tile_size',
             'e8_scale', 'e8_scale_op', 'scale_quant', 'scale_quant_2',
             'e_bit', 'm_bit', 'rotate_dim',
             'ppl', 'loss', 'kl_div_1e6',
+            'smoothquant', 'smooth_alpha', 'calib_file',
         ]
+        sa = getattr(args, '_calib_smooth_alpha', None)
+        calib_on = getattr(args, 'calib_file', None) is not None
         row = {
             'exp_id':       getattr(args, 'exp_id', ''),
             'model':        os.path.basename(args.model_path),
@@ -334,10 +403,13 @@ if __name__ == '__main__':
             'ppl':          f'{ppl:.4f}',
             'loss':         f'{loss:.4f}',
             'kl_div_1e6':   f'{kl:.4f}',
+            'smoothquant':  bool(calib_on),
+            'smooth_alpha': f'{sa:.4f}' if sa is not None else '',
+            'calib_file':   os.path.basename(args.calib_file) if calib_on else '',
         }
         write_header = not os.path.exists(args.result_file)
         with open(args.result_file, 'a', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
             if write_header:
                 writer.writeheader()
             writer.writerow(row)

@@ -77,6 +77,11 @@ def parse_args():
     p.add_argument("--w_tile_size", type=int, default=128)
     p.add_argument("--max_memory", type=str, default="23GB")
 
+    p.add_argument("--calib_file", type=str, default=None,
+                    help="Unified calibration artifact (.pt) from quant/calibrate.py. "
+                         "Applies SmoothQuant (if present) before wrapping and "
+                         "loads static s_of_s buffers after. Default None = "
+                         "dynamic s_of_s, no SmoothQuant.")
     p.add_argument("--tasks", type=str, default=DEFAULT_TASKS,
                     help="Comma-separated lm-eval task names")
     p.add_argument("--num_fewshot", type=int, default=0,
@@ -88,8 +93,8 @@ def parse_args():
 
 
 def load_quantized_model(args):
-    """Load model and optionally wrap with quantization."""
-    from quant.utils import wrap_to_quant_model
+    """Load model and optionally wrap with quantization + calibration."""
+    from quant.utils import wrap_to_quant_model, load_calibration
 
     config = AutoConfig.from_pretrained(args.model_path, trust_remote_code=True)
     with init_empty_weights():
@@ -110,10 +115,30 @@ def load_quantized_model(args):
     )
 
     is_quantized = (args.q1_w < 16 or args.q1_x < 16)
+    calib_file = getattr(args, 'calib_file', None)
     if is_quantized:
+        # Unified calibration mirrors cal_kl_ppl.py. SmoothQuant must run
+        # before wrap_to_quant_model (wrap deletes nn.Linear.weight); s_of_s
+        # buffers are loaded after.
+        if calib_file:
+            blob = torch.load(calib_file, map_location='cpu', weights_only=True)
+            if blob.get('schema_version') != 2:
+                raise RuntimeError(
+                    f"--calib_file schema_version={blob.get('schema_version')} "
+                    "is not supported. Regenerate with quant/calibrate.py.")
+            sa = blob.get('smooth_alpha')
+            act_scales = blob.get('act_scales', {})
+            if sa is not None and act_scales:
+                from quant.smoothquant import apply_smoothquant
+                print(f"[calib] applying SmoothQuant alpha={sa}")
+                apply_smoothquant(model, act_scales, alpha=float(sa))
+
         wrap_to_quant_model(model, args)
         print(f"Model wrapped with quantization: type={args.quant_type}, "
               f"w={args.q1_w}bit, x={args.q1_x}bit, group={args.group_size}")
+
+        if calib_file:
+            load_calibration(model, calib_file)
 
     model.eval()
     return model

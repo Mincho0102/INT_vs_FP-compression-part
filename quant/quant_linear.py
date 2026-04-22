@@ -27,15 +27,31 @@ class QuantParams:
         self.scale_quant_2 = config.scale_quant_2
         self.w_tile_size = getattr(config, 'w_tile_size', 128)
         self.super_block_size = getattr(config, 'super_block_size', -1)
+        # --- Static s_of_s calibration ---
+        # calib_mode=False + no buffers => dynamic s_of_s (default, bit-identical
+        # to pre-calibration behavior). calib_mode=True => driver collects
+        # running reduction (max/EMA) of dynamic s_of_s via an accumulator slot.
+        # When calib_mode=False and a per-layer buffer is set, the forward path
+        # uses it as a static s_of_s_override. These attrs are transient per-call
+        # slots populated by QuantLinear._bind_calib; keeping them on
+        # QuantParams lets the autograd.Function subclasses read them without
+        # any signature change.
+        self.calib_mode = getattr(config, 'calib_mode', False)
+        self.calib_reduce = getattr(config, 'calib_reduce', 'max')
+        self.x_s_of_s_override = None
+        self.w_s_of_s_override = None
+        self.x_s_of_s_accum = None
+        self.w_s_of_s_accum = None
 
 
 
 class IntQuantLinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, quant_params, rotate_h=None):
-        # Forward quantization
-        quantized_x = int_quant(x, quant_params.q1_x, group_size=quant_params.group_size,e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
-        quantized_weight = int_quant(weight, quant_params.q1_w, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
+        # Forward quantization. Calibration hooks pass through via quant_params
+        # attributes that QuantLinear._bind_calib populates before .apply(...).
+        quantized_x = int_quant(x, quant_params.q1_x, group_size=quant_params.group_size,e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size, s_of_s_override=quant_params.x_s_of_s_override, s_of_s_accum=quant_params.x_s_of_s_accum)
+        quantized_weight = int_quant(weight, quant_params.q1_w, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, clip_style=quant_params.clip_style, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size, s_of_s_override=quant_params.w_s_of_s_override, s_of_s_accum=quant_params.w_s_of_s_accum)
         out = F.linear(quantized_x, quantized_weight, bias)
         
         # Save for backward pass
@@ -62,9 +78,10 @@ class IntQuantLinearFunction(torch.autograd.Function):
 class FPQuantLinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, quant_params, rotate_h=None):
-        # Forward quantization
-        quantized_x = fp_quant(x, quant_params.q1_x, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
-        quantized_weight = fp_quant(weight, quant_params.q1_w, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size)
+        # Forward quantization. Calibration hooks pass through via quant_params
+        # attributes that QuantLinear._bind_calib populates before .apply(...).
+        quantized_x = fp_quant(x, quant_params.q1_x, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size, s_of_s_override=quant_params.x_s_of_s_override, s_of_s_accum=quant_params.x_s_of_s_accum)
+        quantized_weight = fp_quant(weight, quant_params.q1_w, quant_params.e_bit, quant_params.m_bit, group_size=quant_params.group_size, e8_scale=quant_params.e8_scale, e8_scale_op=quant_params.e8_scale_op, scale_quant=quant_params.scale_quant, scale_quant_2=quant_params.scale_quant_2, super_block_size=quant_params.super_block_size, s_of_s_override=quant_params.w_s_of_s_override, s_of_s_accum=quant_params.w_s_of_s_accum)
         out = F.linear(quantized_x, quantized_weight, bias)
         
         # Save for backward pass
@@ -171,7 +188,80 @@ class QuantLinear(nn.Module):
         else:
             self.rotate_h = None
 
+        # SmoothQuant runtime buffer. Populated by from_original_module when
+        # the source nn.Linear has a smooth_scale attribute set by
+        # quant.smoothquant.apply_smoothquant (non-fusible o_proj/down_proj).
+        # Default None keeps the forward path bit-identical to pre-SmoothQuant.
+        self.register_buffer("smooth_scale", None, persistent=False)
+
+        # Static s_of_s calibration buffers. Non-persistent so they don't
+        # pollute state_dict for existing checkpoints. Default None = dynamic
+        # s_of_s (original behavior). Only forward paths are wired (activation
+        # + weight); backward calibration is out of scope for this inference
+        # codebase.
+        self.register_buffer("x_s_of_s", None, persistent=False)
+        self.register_buffer("w_s_of_s", None, persistent=False)
+
+    def _bind_calib(self):
+        """Bind per-layer calibration state onto self.quant_params so the
+        autograd.Function subclasses can forward it into fp_quant / int_quant
+        without any apply() signature change. Must be called right before
+        Function.apply(...).
+
+        Three modes (mapping to the design table):
+          * calib_mode=False, no buffer set  => override=None, accum=None
+            (dynamic s_of_s, bit-identical to pre-calibration code).
+          * calib_mode=False, buffer set     => override=buffer, accum=None
+            (inference with static s_of_s).
+          * calib_mode=True                  => override=None, accum=[None]
+            (driver mode: kernel computes dynamic s_of_s and writes it into
+            the slot; QuantLinear._reduce_calib merges it into the buffer).
+        """
+        qp = self.quant_params
+        if qp.calib_mode:
+            qp.x_s_of_s_override = None
+            qp.w_s_of_s_override = None
+            qp.x_s_of_s_accum = [None]
+            qp.w_s_of_s_accum = [None]
+        else:
+            qp.x_s_of_s_override = self.x_s_of_s
+            qp.w_s_of_s_override = self.w_s_of_s
+            qp.x_s_of_s_accum = None
+            qp.w_s_of_s_accum = None
+
+    def _reduce_calib(self):
+        """Fold the just-observed dynamic s_of_s from the accumulator slots
+        into the persistent-per-layer buffers using calib_reduce ('max' or
+        'mean'/EMA). No-op when the corresponding accum slot is None or empty.
+        """
+        qp = self.quant_params
+        reduce_op = qp.calib_reduce
+        for buf_name, accum_name in (("x_s_of_s", "x_s_of_s_accum"),
+                                     ("w_s_of_s", "w_s_of_s_accum")):
+            accum = getattr(qp, accum_name, None)
+            if accum is None:
+                continue
+            new = accum[0]
+            if new is None:
+                continue
+            new = new.detach()
+            cur = getattr(self, buf_name)
+            if cur is None:
+                # register_buffer overwrites the existing None entry.
+                self.register_buffer(buf_name, new.clone(), persistent=False)
+            else:
+                cur = cur.to(device=new.device, dtype=new.dtype)
+                if reduce_op == "max":
+                    merged = torch.maximum(cur, new)
+                else:  # simple EMA
+                    merged = 0.5 * cur + 0.5 * new
+                # In-place copy keeps the registered buffer identity.
+                cur.copy_(merged)
+
     def __repr__(self) -> str:
+            # SmoothQuant tag is appended at the end so existing repr-prefix
+            # matchers keep working when smooth_scale is None (flags-off case).
+            sq_tag = ", smoothquant=True" if self.smooth_scale is not None else ""
             if self.quant_params.quant_type == "fp":
                 return (
                     f"{self.__class__.__name__}("
@@ -185,7 +275,8 @@ class QuantLinear(nn.Module):
                     f"m_bit={self.quant_params.m_bit}, "
                     f"group_size={self.quant_params.group_size}, "
                     f"e8_scale={self.quant_params.e8_scale}, "
-                    f"rotate_dim={self.quant_params.rotate_dim})"
+                    f"rotate_dim={self.quant_params.rotate_dim}"
+                    f"{sq_tag})"
                 )
             elif self.quant_params.quant_type == "deepseek_fp8":
                 act_gs = self.quant_params.group_size if self.quant_params.group_size > 0 else 128
@@ -197,7 +288,8 @@ class QuantLinear(nn.Module):
                     f"quant_type=deepseek_fp8(E4M3), "
                     f"act_group_size={act_gs}, "
                     f"w_tile_size={self.quant_params.w_tile_size}x{self.quant_params.w_tile_size}, "
-                    f"rotate_dim={self.quant_params.rotate_dim})"
+                    f"rotate_dim={self.quant_params.rotate_dim}"
+                    f"{sq_tag})"
                 )
             else:
                 return (
@@ -210,7 +302,8 @@ class QuantLinear(nn.Module):
                     f"w_bit={self.quant_params.q1_w}, "
                     f"group_size={self.quant_params.group_size}, "
                     f"e8_scale={self.quant_params.e8_scale}, "
-                    f"rotate_dim={self.quant_params.rotate_dim})"
+                    f"rotate_dim={self.quant_params.rotate_dim}"
+                    f"{sq_tag})"
                 )
     @classmethod
     def from_original_module(cls, original_module: nn.Linear, config):
@@ -264,20 +357,46 @@ class QuantLinear(nn.Module):
                 new_module.bias.copy_(original_module.bias.clone().detach())
             if new_module.quant_params.rotate_dim > 0:
                 new_module.rotate_h = new_module.rotate_h.to(new_module.weight.device, dtype=new_module.weight.dtype)
-        
+
+            # SmoothQuant: pick up the migration scale if pre-wrap calibration
+            # attached one to the source nn.Linear. Weight was already
+            # pre-multiplied at attach time, so we only need to carry the
+            # per-in-channel divisor forward.
+            smooth = getattr(original_module, "smooth_scale", None)
+            if smooth is not None:
+                new_module.smooth_scale = smooth.detach().to(
+                    device=new_module.weight.device,
+                    dtype=new_module.weight.dtype,
+                )
+
         return new_module
         
     def forward(self, x):
+        # SmoothQuant: pre-divide activations by the per-in-channel migration
+        # scale when attached. Weight was pre-multiplied at apply-time, so we
+        # do NOT touch it here. No-op (bit-identical) when smooth_scale is None.
+        if self.smooth_scale is not None:
+            x = x / self.smooth_scale.to(x.dtype)
         if self.quant_params.rotate_dim > 0:
             x = hadamard_rotate(x, self.rotate_h)
             weight = hadamard_rotate(self.weight, self.rotate_h)
         else:
             weight = self.weight
+        # Bind per-layer calibration state onto quant_params right before
+        # Function.apply so the autograd signature stays unchanged.
+        self._bind_calib()
         if self.quant_params.quant_type == "fp":
-            return FPQuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
+            out = FPQuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
         elif self.quant_params.quant_type == "int":
-            return IntQuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
+            out = IntQuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
         elif self.quant_params.quant_type == "deepseek_fp8":
-            return DeepSeekFP8QuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
+            # deepseek_fp8 has no scale_quant / s_of_s concept; the bind is
+            # harmless (kernels don't read calibration slots).
+            out = DeepSeekFP8QuantLinearFunction.apply(x, weight, self.bias, self.quant_params, self.rotate_h)
         else:
             raise ValueError(f"Unknown quant_type: '{self.quant_params.quant_type}'")
+        # In calibration mode, fold the just-observed dynamic s_of_s into the
+        # per-layer buffers so the driver can read them out at the end.
+        if self.quant_params.calib_mode:
+            self._reduce_calib()
+        return out

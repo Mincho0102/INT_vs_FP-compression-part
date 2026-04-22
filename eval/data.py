@@ -19,24 +19,29 @@ def get_wikitext2_test_sep(tokenizer, n_samples=128,seqlen=2048):
     return testenc
 
 # ADD THIS FUNCTION FOR C4
-def get_c4_test(tokenizer, n_samples=128, seqlen=4096):
+def get_c4_test(tokenizer, n_samples=128, seqlen=4096, offset=0):
+    """Loads and tokenizes the C4 validation set.
+
+    offset: skip this many documents from the start of the stream before
+    collecting n_samples. Lets callers carve out disjoint slices for
+    calibration-vs-eval when using the same dataset source.
     """
-    Loads and tokenizes the C4 validation set.
-    """
-    print("Loading and tokenizing C4 validation set...")
+    print(f"Loading and tokenizing C4 validation set (offset={offset})...")
     # Using a streaming dataset to avoid downloading the whole thing
     dataset = load_dataset('allenai/c4', 'en', split='validation', streaming=True)
-    
+    if offset > 0:
+        dataset = dataset.skip(offset)
+
     tokenized_samples = []
     for sample in tqdm(dataset.take(n_samples), total=n_samples):
         tokenized_samples.append(tokenizer(sample['text'])['input_ids'])
 
     # Concatenate all tokenized samples into one long sequence
     all_tokens = [token for sample in tokenized_samples for token in sample]
-    
+
     # Truncate to the desired total length
     all_tokens = all_tokens[:n_samples * seqlen]
-    
+
     # Reshape into the final tensor
     test_data = torch.tensor(all_tokens).reshape(1, -1)
     print(f"C4 data loaded. Shape: {test_data.shape}")
