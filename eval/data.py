@@ -10,6 +10,15 @@ def get_wikitext2_test(tokenizer):
     testenc = tokenizer("\n\n".join(testdata['text']), return_tensors='pt')
     return testenc
 
+
+def get_wikitext2_train(tokenizer):
+    """Full wikitext-2 train split tokenized. Use for calibration (disjoint
+    from the test split used by get_wikitext2_test)."""
+    print("get_wikitext2_train")
+    traindata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='train')
+    testenc = tokenizer("\n\n".join(traindata['text']), return_tensors='pt')
+    return testenc
+
 def get_wikitext2_test_sep(tokenizer, n_samples=128,seqlen=2048):
     testdata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='test')
     testenc = tokenizer("\n\n".join(testdata['text']), return_tensors='pt')
@@ -46,6 +55,30 @@ def get_c4_test(tokenizer, n_samples=128, seqlen=4096, offset=0):
     test_data = torch.tensor(all_tokens).reshape(1, -1)
     print(f"C4 data loaded. Shape: {test_data.shape}")
     return test_data
+
+# ADD THIS FUNCTION FOR PILE
+def get_pile_test(tokenizer, n_samples=128, seqlen=4096, offset=0):
+    """Stream Pile-val samples (mit-han-lab/pile-val-backup) and tokenize.
+
+    Mirrors `get_c4_test`: deterministic `.skip(offset).take(n_samples)` so
+    callers can carve out disjoint calibration/eval slices.
+    """
+    print(f"Loading and tokenizing Pile validation set (offset={offset})...")
+    dataset = load_dataset('mit-han-lab/pile-val-backup', split='validation',
+                           streaming=True)
+    if offset > 0:
+        dataset = dataset.skip(offset)
+
+    tokenized_samples = []
+    for sample in tqdm(dataset.take(n_samples), total=n_samples):
+        tokenized_samples.append(tokenizer(sample['text'])['input_ids'])
+
+    all_tokens = [token for sample in tokenized_samples for token in sample]
+    all_tokens = all_tokens[:n_samples * seqlen]
+    test_data = torch.tensor(all_tokens).reshape(1, -1)
+    print(f"Pile data loaded. Shape: {test_data.shape}")
+    return test_data
+
 
 # ADD THIS FUNCTION FOR PG-19
 def get_pg19_test(tokenizer, n_samples=128, seqlen=4096):

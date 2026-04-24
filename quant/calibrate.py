@@ -75,7 +75,7 @@ def parse_args():
 
     # Calibration data
     p.add_argument('--calib_dataset', type=str, default='c4',
-                   choices=['wikitext2', 'c4', 'pg19'])
+                   choices=['wikitext2', 'wikitext2_train', 'c4', 'pg19', 'pile'])
     p.add_argument('--calib_samples', type=int, default=128)
     p.add_argument('--calib_seqlen', type=int, default=2048)
     p.add_argument('--calib_reduce', type=str, default='max', choices=['max', 'mean'])

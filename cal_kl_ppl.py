@@ -6,7 +6,10 @@ import os
 import csv
 from quant.utils import wrap_to_quant_model, load_calibration
 from tqdm import tqdm
-from eval.data import get_wikitext2_test, get_c4_test, get_pg19_test
+from eval.data import (
+    get_wikitext2_test, get_wikitext2_train,
+    get_c4_test, get_pg19_test, get_pile_test,
+)
 from accelerate import infer_auto_device_map, dispatch_model, init_empty_weights
 from accelerate.hooks import remove_hook_from_module
 
@@ -42,10 +45,16 @@ def parse_args():
         '--dataset',
         type=str,
         default='wikitext2',
-        choices=['wikitext2', 'c4', 'pg19'],
+        choices=['wikitext2', 'c4', 'pg19', 'pile'],
         help='Dataset to use for KL divergence calculation.'
     )
     parser.add_argument('--topk', type=int, default=25)
+    parser.add_argument('--c4_offset', type=int, default=0,
+                        help='c4/pile: skip this many documents from the start '
+                             'of the streaming split before taking n_samples.')
+    parser.add_argument('--c4_n_samples', type=int, default=128,
+                        help='c4/pile: number of documents to pull (pre-token '
+                             'reshape). Default 128 matches the historical eval.')
     parser.add_argument('--result_file', type=str, default=None,
                         help='CSV file to append results to (created if not exists).')
     parser.add_argument('--exp_id', type=str, default='',
@@ -75,14 +84,19 @@ def parse_args():
     return args
 
 
-def _get_fp_cache_path(cache_dir, model_path, dataset, topk, seqlen):
+def _get_fp_cache_path(cache_dir, model_path, dataset, topk, seqlen,
+                       c4_offset=0, c4_n_samples=128):
     """Deterministic cache file path for (model, dataset, topk, seqlen).
 
-    The FP baseline is independent of any calibration state, so the cache key
-    is simply the tuple above.
+    FP baseline is independent of any calibration state. For streaming
+    datasets (c4 / pile) the (offset, n_samples) slice identifies the eval
+    data, so it is appended to the key when non-default to avoid collisions.
     """
     model_name = os.path.basename(model_path).replace("/", "_")
-    return os.path.join(cache_dir, f"{model_name}_{dataset}_top{topk}_seq{seqlen}.pt")
+    base = f"{model_name}_{dataset}_top{topk}_seq{seqlen}"
+    if dataset in ("c4", "pile") and (c4_offset != 0 or c4_n_samples != 128):
+        base = f"{base}_off{c4_offset}_n{c4_n_samples}"
+    return os.path.join(cache_dir, f"{base}.pt")
 
 
 def _load_model_with_device_map(model_path, max_memory):
@@ -131,15 +145,22 @@ def _load_model_with_device_map(model_path, max_memory):
 def _load_testenc(tokenizer, dataset, seqlen, c4_offset=0, c4_n_samples=128):
     """Load and reshape test encoding.
 
-    c4_offset / c4_n_samples: only used when dataset == 'c4'. Lets callers
-    (e.g. calibration scripts) request a disjoint slice from the eval set.
-    Defaults preserve the original eval behavior.
+    c4_offset / c4_n_samples also apply to the 'pile' streaming loader — they
+    let callers carve out disjoint calibration/eval slices from the same
+    streaming source. Ignored for non-streaming datasets.
     """
     if dataset == 'wikitext2':
         testenc = get_wikitext2_test(tokenizer).input_ids
+    elif dataset == 'wikitext2_train':
+        # Calibration-only convenience: wikitext-2 train split, disjoint from
+        # the 'wikitext2' (test) eval slice.
+        testenc = get_wikitext2_train(tokenizer).input_ids
     elif dataset == 'c4':
         testenc = get_c4_test(tokenizer, n_samples=c4_n_samples,
                               seqlen=seqlen, offset=c4_offset)
+    elif dataset == 'pile':
+        testenc = get_pile_test(tokenizer, n_samples=c4_n_samples,
+                                seqlen=seqlen, offset=c4_offset)
     elif dataset == 'pg19':
         testenc = get_pg19_test(tokenizer, n_samples=32, seqlen=seqlen)
     else:
@@ -152,16 +173,17 @@ def _load_testenc(tokenizer, dataset, seqlen, c4_offset=0, c4_n_samples=128):
 @torch.no_grad()
 def compute_fp_logits(model_path, tokenizer, max_memory, seqlen=4096,
                       dataset='wikitext2', topk=100, debug=False,
-                      cache_dir=None):
+                      cache_dir=None, c4_offset=0, c4_n_samples=128):
     """Compute and cache FP model's top-k logits.
 
-    The FP baseline is never modified by calibration, so the cache key is the
-    plain (model, dataset, topk, seqlen) tuple; calib-on / calib-off runs
-    share the same cache file.
+    c4_offset / c4_n_samples flow into `_load_testenc` for streaming datasets
+    (c4 / pile) and into the cache key so different slices don't collide.
     """
+    key_kwargs = dict(c4_offset=c4_offset, c4_n_samples=c4_n_samples)
     # Check disk cache
     if cache_dir:
-        cache_path = _get_fp_cache_path(cache_dir, model_path, dataset, topk, seqlen)
+        cache_path = _get_fp_cache_path(cache_dir, model_path, dataset,
+                                        topk, seqlen, **key_kwargs)
         if os.path.exists(cache_path):
             print(f"\n--- Stage 1: Loading cached FP logits from {cache_path} ---")
             cache = torch.load(cache_path, map_location='cpu', weights_only=True)
@@ -171,7 +193,7 @@ def compute_fp_logits(model_path, tokenizer, max_memory, seqlen=4096,
 
     # No cache — compute FP logits
     device = 'cuda'
-    testenc = _load_testenc(tokenizer, dataset, seqlen)
+    testenc = _load_testenc(tokenizer, dataset, seqlen, **key_kwargs)
     nsamples = testenc.shape[0]
     print(f"Evaluating on {dataset} with {nsamples} samples...")
 
@@ -196,7 +218,8 @@ def compute_fp_logits(model_path, tokenizer, max_memory, seqlen=4096,
     # Save to disk cache
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
-        cache_path = _get_fp_cache_path(cache_dir, model_path, dataset, topk, seqlen)
+        cache_path = _get_fp_cache_path(cache_dir, model_path, dataset,
+                                        topk, seqlen, **key_kwargs)
         torch.save({'logits': cached_fp_logits, 'testenc': testenc}, cache_path)
         print(f"    Saved FP logits cache to {cache_path} "
               f"({os.path.getsize(cache_path) / 1e6:.1f} MB)")
@@ -221,17 +244,21 @@ def evaluate_ppl_and_kl(model_path, quant_args, tokenizer, seqlen=4096,
     device = 'cuda'
     max_memory = getattr(quant_args, 'max_memory', '23GB')
     debug = getattr(quant_args, 'debug', False)
+    c4_offset = getattr(quant_args, 'c4_offset', 0)
+    c4_n_samples = getattr(quant_args, 'c4_n_samples', 128)
 
     calib_file = getattr(quant_args, 'calib_file', None)
 
     # =================================================================
     # Stage 1: Get FP logits (from cache or compute)
     # =================================================================
-    # FP baseline is independent of calibration — cache is shared.
+    # FP baseline is independent of calibration — cache is shared across
+    # calib-on/off runs but keyed on the eval slice for c4/pile.
     cached_fp_logits, testenc = compute_fp_logits(
         model_path, tokenizer, max_memory,
         seqlen=seqlen, dataset=dataset, topk=topk,
         debug=debug, cache_dir=fp_logits_cache_dir,
+        c4_offset=c4_offset, c4_n_samples=c4_n_samples,
     )
     nsamples = testenc.shape[0]
 
